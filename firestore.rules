@@ -1,0 +1,546 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Global Hardened Primitives
+    // -------------------------------------------------------------------------
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedAuth() {
+      return isSignedIn() && (
+        ('email_verified' in request.auth.token && request.auth.token.email_verified == true) ||
+        request.auth.token.firebase.sign_in_provider == 'phone' ||
+        request.auth.token.firebase.sign_in_provider == 'password'
+      );
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function orgExists(orgId) {
+      return exists(/databases/$(database)/documents/organizations/$(orgId));
+    }
+
+    function getOrg(orgId) {
+      return get(/databases/$(database)/documents/organizations/$(orgId)).data;
+    }
+
+    function isOrgOwner(orgId) {
+      return isSignedIn() && orgExists(orgId) && getOrg(orgId).ownerId == request.auth.uid;
+    }
+
+    function memberExists(orgId, memberId) {
+      return exists(/databases/$(database)/documents/organizations/$(orgId)/members/$(memberId));
+    }
+
+    function getMember(orgId, memberId) {
+      return get(/databases/$(database)/documents/organizations/$(orgId)/members/$(memberId)).data;
+    }
+
+    function isOrgManager(orgId) {
+      return isSignedIn() && (
+        isOrgOwner(orgId) ||
+        (memberExists(orgId, request.auth.uid) &&
+          getMember(orgId, request.auth.uid).role == 'manager' &&
+          getMember(orgId, request.auth.uid).status == 'active')
+      );
+    }
+
+    function isActiveOrgMember(orgId) {
+      return isSignedIn() && (
+        isOrgOwner(orgId) ||
+        (memberExists(orgId, request.auth.uid) &&
+          getMember(orgId, request.auth.uid).status != 'terminated')
+      );
+    }
+
+    // -------------------------------------------------------------------------
+    // Entity Validation Blueprints
+    // -------------------------------------------------------------------------
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'name'])
+        && data.uid == userId
+        && isValidId(data.uid)
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 100
+        && (!('email' in data) || data.email == null || (data.email is string && data.email.size() <= 160))
+        && (!('phone' in data) || data.phone == null || (data.phone is string && data.phone.size() <= 32))
+        && (!('organizationId' in data) || data.organizationId == null || (data.organizationId is string && data.organizationId.size() <= 128))
+        && (!('role' in data) || data.role in ['manager', 'worker'])
+        && (!('status' in data) || data.status in ['active', 'away', 'terminated'])
+        && (!('sector' in data) || data.sector == null || (data.sector is string && data.sector.size() <= 80))
+        && (!('mode' in data) || data.mode == null || data.mode in ['client', 'demo'])
+        && (!('createdAt' in data) || data.createdAt == null || data.createdAt is timestamp)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidOrganization(data) {
+      return data.keys().hasAll(['name', 'sector', 'ownerId'])
+        && (!('id' in data) || data.id == null || isValidId(data.id))
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 120
+        && data.sector is string && data.sector.size() >= 2 && data.sector.size() <= 80
+        && (!('sectors' in data) || data.sectors == null || (data.sectors is list && data.sectors.size() >= 1 && data.sectors.size() <= 30 && data.sectors[0] is string && data.sectors[0].size() >= 1 && data.sectors[0].size() <= 80))
+        && (!('googleSheetId' in data) || data.googleSheetId == null || (data.googleSheetId is string && data.googleSheetId.size() <= 200))
+        && (!('googleSheetName' in data) || data.googleSheetName == null || (data.googleSheetName is string && data.googleSheetName.size() <= 200))
+        && (!('excelItemId' in data) || data.excelItemId == null || (data.excelItemId is string && data.excelItemId.size() <= 200))
+        && (!('excelFileName' in data) || data.excelFileName == null || (data.excelFileName is string && data.excelFileName.size() <= 200))
+        && isValidId(data.ownerId)
+        && (!('mode' in data) || data.mode == null || data.mode == '' || data.mode in ['client', 'demo'])
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMember(data, orgId, memberId) {
+      return data.keys().hasAll(['id', 'organizationId', 'name', 'sector', 'role', 'status'])
+        && data.id == memberId
+        && isValidId(data.id)
+        && data.organizationId == orgId
+        && isValidId(data.organizationId)
+        && (!('orgOwnerId' in data) || isValidId(data.orgOwnerId))
+        && (!('linkedUid' in data) || data.linkedUid == null || (data.linkedUid is string && data.linkedUid.size() <= 128))
+        && (!('inviteId' in data) || data.inviteId == null || (data.inviteId is string && data.inviteId.size() <= 128))
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 100
+        && (!('email' in data) || data.email == null || (data.email is string && data.email.size() <= 160))
+        && (!('phone' in data) || data.phone == null || (data.phone is string && data.phone.size() <= 32))
+        && data.sector is string && data.sector.size() >= 1 && data.sector.size() <= 80
+        && data.role in ['manager', 'worker']
+        && data.status in ['active', 'away', 'terminated']
+        && (!('mode' in data) || data.mode == null || data.mode in ['client', 'demo'])
+        && (!('createdAt' in data) || data.createdAt == null || data.createdAt is timestamp)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCatalogItem(data, orgId, epiId) {
+      return data.keys().hasAll(['id', 'organizationId', 'orgOwnerId', 'name', 'category', 'ca', 'sizes', 'maxQuantity', 'recommendedForPowderCoating', 'active', 'mode', 'createdAt', 'updatedAt'])
+        && data.id == epiId
+        && isValidId(data.id)
+        && data.organizationId == orgId
+        && isValidId(data.organizationId)
+        && isValidId(data.orgOwnerId)
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 120
+        && data.category is string && data.category.size() >= 2 && data.category.size() <= 60
+        && data.ca is string && data.ca.size() <= 40
+        && data.sizes is list && data.sizes.size() >= 1 && data.sizes.size() <= 15 && data.sizes[0] is string
+        && data.maxQuantity is int && data.maxQuantity >= 1 && data.maxQuantity <= 100
+        && data.recommendedForPowderCoating is bool
+        && (!('description' in data) || data.description == null || (data.description is string && data.description.size() <= 400))
+        && (!('imageUrl' in data) || data.imageUrl == null || (data.imageUrl is string && data.imageUrl.size() <= 300))
+        && (!('stockQuantity' in data) || data.stockQuantity == null || (data.stockQuantity is int && data.stockQuantity >= 0 && data.stockQuantity <= 100000))
+        && (!('minStockAlert' in data) || data.minStockAlert == null || (data.minStockAlert is int && data.minStockAlert >= 0 && data.minStockAlert <= 100000))
+        && data.active is bool
+        && data.mode == 'client'
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidRequest(data, orgId, requestId) {
+      return data.keys().hasAll(['id', 'organizationId', 'orgOwnerId', 'requesterId', 'requesterName', 'sector', 'items', 'status', 'mode', 'createdAt', 'updatedAt'])
+        && data.id == requestId
+        && isValidId(data.id)
+        && data.organizationId == orgId
+        && isValidId(data.organizationId)
+        && isValidId(data.orgOwnerId)
+        && isValidId(data.requesterId)
+        && data.requesterName is string && data.requesterName.size() >= 2 && data.requesterName.size() <= 100
+        && (!('requesterPhone' in data) || data.requesterPhone == null || (data.requesterPhone is string && data.requesterPhone.size() <= 32))
+        && data.sector is string && data.sector.size() >= 1 && data.sector.size() <= 80
+        && data.items is list && data.items.size() >= 1 && data.items.size() <= 15 && data.items[0] is map
+        && data.status in ['pending', 'approved', 'rejected', 'delivered']
+        && (!('workerNotes' in data) || data.workerNotes == null || (data.workerNotes is string && data.workerNotes.size() <= 500))
+        && (!('managerNotes' in data) || data.managerNotes == null || (data.managerNotes is string && data.managerNotes.size() <= 500))
+        && (!('reviewedBy' in data) || data.reviewedBy == null || (data.reviewedBy is string && data.reviewedBy.size() <= 128))
+        && data.mode == 'client'
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp
+        && (!('reviewedAt' in data) || data.reviewedAt == null || data.reviewedAt is timestamp)
+        && (!('deliveredAt' in data) || data.deliveredAt == null || data.deliveredAt is timestamp);
+    }
+
+    function isValidInvite(data, inviteId) {
+      return data.keys().hasAll(['id', 'organizationId', 'organizationName', 'sector', 'role'])
+        && data.id == inviteId
+        && isValidId(data.id)
+        && isValidId(data.organizationId)
+        && data.organizationName is string && data.organizationName.size() >= 2 && data.organizationName.size() <= 120
+        && (!('orgOwnerId' in data) || isValidId(data.orgOwnerId))
+        && data.sector is string && data.sector.size() >= 1 && data.sector.size() <= 80
+        && data.role in ['worker', 'manager']
+        && (!('createdBy' in data) || isValidId(data.createdBy))
+        && (!('used' in data) || data.used is bool)
+        && (!('usedBy' in data) || data.usedBy == null || (data.usedBy is string && data.usedBy.size() <= 128))
+        && (!('mode' in data) || data.mode == null || data.mode in ['client', 'demo'])
+        && (!('createdAt' in data) || data.createdAt == null || data.createdAt is timestamp)
+        && (!('usedAt' in data) || data.usedAt == null || data.usedAt is timestamp);
+    }
+
+    // -------------------------------------------------------------------------
+    // /users/{userId} — Strict Owner-Only Private Profile (Pillar 6)
+    // -------------------------------------------------------------------------
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && isOwner(userId);
+      allow list: if false;
+
+      allow create: if isVerifiedAuth()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().keys().hasAll(['uid', 'name', 'role', 'status', 'mode', 'createdAt', 'updatedAt'])
+        && incoming().keys().hasOnly(['uid', 'name', 'email', 'phone', 'organizationId', 'role', 'status', 'sector', 'mode', 'createdAt', 'updatedAt'])
+        && incoming().mode == 'client'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          (incoming().role == 'worker' && incoming().status == 'active' && incoming().organizationId == '')
+          ||
+          (incoming().role == 'manager'
+            && incoming().status == 'active'
+            && incoming().organizationId != ''
+            && getAfter(/databases/$(database)/documents/organizations/$(incoming().organizationId)).data.ownerId == request.auth.uid)
+          ||
+          (incoming().organizationId != ''
+            && getAfter(/databases/$(database)/documents/organizations/$(incoming().organizationId)/members/$(userId)).data.linkedUid == request.auth.uid
+            && getAfter(/databases/$(database)/documents/organizations/$(incoming().organizationId)/members/$(userId)).data.role == incoming().role
+            && getAfter(/databases/$(database)/documents/organizations/$(incoming().organizationId)/members/$(userId)).data.status == incoming().status)
+        );
+
+      allow update: if isVerifiedAuth()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt)
+        && incoming().updatedAt == request.time
+        && (
+          // Action: Update own contact details without changing role/org/status
+          (incoming().diff(existing()).affectedKeys().hasOnly(['name', 'phone', 'sector', 'updatedAt'])
+            && incoming().role == existing().role
+            && incoming().status == existing().status
+            && incoming().organizationId == existing().organizationId)
+          ||
+          // Action: Leave active organization
+          (incoming().diff(existing()).affectedKeys().hasOnly(['organizationId', 'mode', 'updatedAt'])
+            && incoming().organizationId == ''
+            && incoming().role == existing().role
+            && incoming().status == existing().status)
+          ||
+          // Action: Switch to or create an owned organization
+          (incoming().diff(existing()).affectedKeys().hasOnly(['name', 'phone', 'organizationId', 'role', 'status', 'sector', 'mode', 'updatedAt'])
+            && incoming().organizationId != ''
+            && incoming().role == 'manager'
+            && incoming().status == 'active'
+            && getAfter(/databases/$(database)/documents/organizations/$(incoming().organizationId)).data.ownerId == request.auth.uid)
+          ||
+          // Action: Join organization atomically via member record bound to an invite
+          (incoming().diff(existing()).affectedKeys().hasOnly(['name', 'phone', 'organizationId', 'role', 'status', 'sector', 'mode', 'updatedAt'])
+            && incoming().organizationId != ''
+            && getAfter(/databases/$(database)/documents/organizations/$(incoming().organizationId)/members/$(userId)).data.linkedUid == request.auth.uid
+            && getAfter(/databases/$(database)/documents/organizations/$(incoming().organizationId)/members/$(userId)).data.role == incoming().role
+            && getAfter(/databases/$(database)/documents/organizations/$(incoming().organizationId)/members/$(userId)).data.status == incoming().status)
+        );
+
+      allow delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // /organizations/{orgId} — Multi-Tenant Root & Subcollections
+    // -------------------------------------------------------------------------
+    match /organizations/{orgId} {
+      allow get: if isSignedIn() && isValidId(orgId) && (
+        existing().ownerId == request.auth.uid ||
+        memberExists(orgId, request.auth.uid)
+      );
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+
+      allow create: if isVerifiedAuth()
+        && isValidId(orgId)
+        && isValidOrganization(incoming())
+        && incoming().id == orgId
+        && incoming().keys().hasAll(['id', 'name', 'sector', 'ownerId', 'mode', 'createdAt', 'updatedAt'])
+        && incoming().keys().hasOnly(['id', 'name', 'sector', 'sectors', 'ownerId', 'mode', 'googleSheetId', 'googleSheetName', 'excelItemId', 'excelFileName', 'createdAt', 'updatedAt'])
+        && incoming().mode == 'client'
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedAuth()
+        && isValidId(orgId)
+        && isValidOrganization(incoming())
+        && (!('id' in existing()) || incoming().id == existing().id)
+        && incoming().ownerId == existing().ownerId
+        && (!('mode' in existing()) || incoming().mode == existing().mode)
+        && (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt)
+        && incoming().updatedAt == request.time
+        && (existing().ownerId == request.auth.uid || isOrgManager(orgId))
+        && (
+          // Action: Register or rename sectors / organization workspace name
+          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'sector', 'sectors', 'updatedAt'])
+          ||
+          // Action: Link Google Sheets / Microsoft Excel spreadsheets
+          incoming().diff(existing()).affectedKeys().hasOnly(['googleSheetId', 'googleSheetName', 'excelItemId', 'excelFileName', 'updatedAt'])
+        );
+
+      allow delete: if isVerifiedAuth()
+        && isValidId(orgId)
+        && existing().ownerId == request.auth.uid;
+
+      // -----------------------------------------------------------------------
+      // /organizations/{orgId}/members/{memberId} — Collaborator PII Isolation
+      // -----------------------------------------------------------------------
+      match /members/{memberId} {
+        allow get: if isSignedIn() && isValidId(orgId) && isValidId(memberId) && (
+          memberId == request.auth.uid ||
+          existing().linkedUid == request.auth.uid ||
+          isOrgManager(orgId) ||
+          (memberExists(orgId, request.auth.uid) &&
+            getMember(orgId, request.auth.uid).status != 'terminated' &&
+            existing().role == 'manager')
+        );
+        allow list: if isSignedIn() && (
+          existing().orgOwnerId == request.auth.uid ||
+          existing().linkedUid == request.auth.uid ||
+          isOrgManager(orgId)
+        );
+
+        allow create: if isVerifiedAuth()
+          && isValidId(orgId)
+          && isValidId(memberId)
+          && isValidMember(incoming(), orgId, memberId)
+          && incoming().keys().hasAll(['id', 'organizationId', 'orgOwnerId', 'name', 'sector', 'role', 'status', 'mode', 'createdAt', 'updatedAt'])
+          && incoming().keys().hasOnly(['id', 'organizationId', 'orgOwnerId', 'linkedUid', 'inviteId', 'name', 'email', 'phone', 'sector', 'role', 'status', 'mode', 'createdAt', 'updatedAt'])
+          && incoming().mode == 'client'
+          && orgExists(orgId)
+          && incoming().orgOwnerId == getOrg(orgId).ownerId
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && (
+            // Action: Org owner or active manager adds a member (or owner initializes self)
+            isOrgManager(orgId)
+            ||
+            // Action: Collaborator joins via valid invite link
+            (memberId == request.auth.uid
+              && incoming().linkedUid == request.auth.uid
+              && incoming().status == 'active'
+              && ('inviteId' in incoming())
+              && isValidId(incoming().inviteId)
+              && exists(/databases/$(database)/documents/invites/$(incoming().inviteId))
+              && get(/databases/$(database)/documents/invites/$(incoming().inviteId)).data.organizationId == orgId
+              && get(/databases/$(database)/documents/invites/$(incoming().inviteId)).data.orgOwnerId == incoming().orgOwnerId
+              && get(/databases/$(database)/documents/invites/$(incoming().inviteId)).data.sector == incoming().sector
+              && get(/databases/$(database)/documents/invites/$(incoming().inviteId)).data.role == incoming().role
+              && get(/databases/$(database)/documents/invites/$(incoming().inviteId)).data.used == false)
+          );
+
+        allow update: if isVerifiedAuth()
+          && isValidId(orgId)
+          && isValidId(memberId)
+          && isValidMember(incoming(), orgId, memberId)
+          && incoming().id == existing().id
+          && incoming().organizationId == existing().organizationId
+          && (!('orgOwnerId' in existing()) || incoming().orgOwnerId == existing().orgOwnerId)
+          && (!('mode' in existing()) || incoming().mode == existing().mode)
+          && (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt)
+          && incoming().updatedAt == request.time
+          && (
+            // Action: Manager updates collaborator status
+            (isOrgManager(orgId)
+              && (memberId != getOrg(orgId).ownerId || incoming().status == 'active')
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
+            ||
+            // Action: Manager edits collaborator registration details
+            (isOrgManager(orgId)
+              && (memberId != getOrg(orgId).ownerId || (incoming().role == 'manager' && incoming().status == 'active'))
+              && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'sector', 'phone', 'email', 'role', 'status', 'updatedAt']))
+            ||
+            // Action: Collaborator/manager updates own WhatsApp phone
+            ((memberId == request.auth.uid || existing().linkedUid == request.auth.uid)
+              && existing().status != 'terminated'
+              && incoming().diff(existing()).affectedKeys().hasOnly(['phone', 'updatedAt']))
+            ||
+            // Action: Active collaborator refreshes registration via valid invite link
+            (memberId == request.auth.uid
+              && existing().linkedUid == request.auth.uid
+              && existing().status != 'terminated'
+              && incoming().status == existing().status
+              && incoming().diff(existing()).affectedKeys().hasOnly(['inviteId', 'name', 'email', 'phone', 'sector', 'role', 'updatedAt'])
+              && ('inviteId' in incoming())
+              && isValidId(incoming().inviteId)
+              && exists(/databases/$(database)/documents/invites/$(incoming().inviteId))
+              && get(/databases/$(database)/documents/invites/$(incoming().inviteId)).data.organizationId == orgId
+              && get(/databases/$(database)/documents/invites/$(incoming().inviteId)).data.sector == incoming().sector
+              && get(/databases/$(database)/documents/invites/$(incoming().inviteId)).data.role == incoming().role
+              && get(/databases/$(database)/documents/invites/$(incoming().inviteId)).data.used == false)
+          );
+
+        allow delete: if isVerifiedAuth()
+          && isValidId(orgId)
+          && isValidId(memberId)
+          && isOrgManager(orgId)
+          && memberId != getOrg(orgId).ownerId;
+      }
+
+      // -----------------------------------------------------------------------
+      // /organizations/{orgId}/catalog/{epiId} — Tenant-Scoped EPI Catalog
+      // -----------------------------------------------------------------------
+      match /catalog/{epiId} {
+        allow get: if isSignedIn() && isValidId(orgId) && isValidId(epiId) && (
+          isOrgOwner(orgId) || memberExists(orgId, request.auth.uid)
+        );
+        allow list: if isSignedIn() && existing().organizationId == orgId && (
+          isOrgOwner(orgId) || memberExists(orgId, request.auth.uid)
+        );
+
+        allow create: if isVerifiedAuth()
+          && isValidId(orgId)
+          && isValidId(epiId)
+          && isValidCatalogItem(incoming(), orgId, epiId)
+          && incoming().keys().hasOnly(['id', 'organizationId', 'orgOwnerId', 'name', 'category', 'ca', 'sizes', 'maxQuantity', 'recommendedForPowderCoating', 'description', 'imageUrl', 'stockQuantity', 'minStockAlert', 'active', 'mode', 'createdAt', 'updatedAt'])
+          && orgExists(orgId)
+          && incoming().orgOwnerId == getOrg(orgId).ownerId
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && isOrgManager(orgId);
+
+        allow update: if isVerifiedAuth()
+          && isValidId(orgId)
+          && isValidId(epiId)
+          && isValidCatalogItem(incoming(), orgId, epiId)
+          && incoming().id == existing().id
+          && incoming().organizationId == existing().organizationId
+          && incoming().orgOwnerId == existing().orgOwnerId
+          && incoming().mode == existing().mode
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'category', 'ca', 'sizes', 'maxQuantity', 'recommendedForPowderCoating', 'description', 'imageUrl', 'stockQuantity', 'minStockAlert', 'active', 'updatedAt'])
+          && isOrgManager(orgId);
+
+        allow delete: if isVerifiedAuth() && isValidId(orgId) && isValidId(epiId) && isOrgManager(orgId);
+      }
+
+      // -----------------------------------------------------------------------
+      // /organizations/{orgId}/requests/{requestId} — EPI Request State Machine
+      // -----------------------------------------------------------------------
+      match /requests/{requestId} {
+        allow get: if isSignedIn() && isValidId(orgId) && isValidId(requestId) && (
+          existing().requesterId == request.auth.uid ||
+          isOrgManager(orgId)
+        );
+        allow list: if isSignedIn() && (
+          existing().orgOwnerId == request.auth.uid ||
+          existing().requesterId == request.auth.uid ||
+          isOrgManager(orgId)
+        );
+
+        allow create: if isVerifiedAuth()
+          && isValidId(orgId)
+          && isValidId(requestId)
+          && isValidRequest(incoming(), orgId, requestId)
+          && incoming().keys().hasOnly(['id', 'organizationId', 'orgOwnerId', 'requesterId', 'requesterName', 'requesterPhone', 'sector', 'items', 'status', 'workerNotes', 'managerNotes', 'reviewedBy', 'mode', 'createdAt', 'updatedAt', 'reviewedAt', 'deliveredAt'])
+          && incoming().requesterId == request.auth.uid
+          && incoming().status == 'pending'
+          && !('reviewedBy' in incoming())
+          && !('reviewedAt' in incoming())
+          && !('deliveredAt' in incoming())
+          && !('managerNotes' in incoming())
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && orgExists(orgId)
+          && incoming().orgOwnerId == getOrg(orgId).ownerId
+          && isActiveOrgMember(orgId);
+
+        allow update: if isVerifiedAuth()
+          && isValidId(orgId)
+          && isValidId(requestId)
+          && isValidRequest(incoming(), orgId, requestId)
+          && incoming().id == existing().id
+          && incoming().organizationId == existing().organizationId
+          && incoming().orgOwnerId == existing().orgOwnerId
+          && incoming().requesterId == existing().requesterId
+          && incoming().mode == existing().mode
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && isOrgManager(orgId)
+          && (
+            // Action: Manager reviews pending request (pending -> approved | rejected)
+            (existing().status == 'pending'
+              && incoming().status in ['approved', 'rejected']
+              && incoming().reviewedBy == request.auth.uid
+              && incoming().reviewedAt == request.time
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'managerNotes', 'reviewedBy', 'reviewedAt', 'updatedAt']))
+            ||
+            // Action: Manager confirms delivery (approved -> delivered)
+            (existing().status == 'approved'
+              && incoming().status == 'delivered'
+              && incoming().deliveredAt == request.time
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'deliveredAt', 'managerNotes', 'updatedAt']))
+            ||
+            // Action: Manager updates observation notes without reopening status
+            (incoming().status == existing().status
+              && incoming().diff(existing()).affectedKeys().hasOnly(['managerNotes', 'updatedAt']))
+          );
+
+        allow delete: if false;
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // /invites/{inviteId} — Sector Invite Links
+    // -------------------------------------------------------------------------
+    match /invites/{inviteId} {
+      allow get: if isSignedIn() && isValidId(inviteId);
+      allow list: if isSignedIn() && (
+        existing().orgOwnerId == request.auth.uid ||
+        existing().createdBy == request.auth.uid
+      );
+
+      allow create: if isVerifiedAuth()
+        && isValidId(inviteId)
+        && isValidInvite(incoming(), inviteId)
+        && incoming().keys().hasAll(['id', 'organizationId', 'organizationName', 'orgOwnerId', 'sector', 'role', 'createdBy', 'used', 'mode', 'createdAt'])
+        && incoming().keys().hasOnly(['id', 'organizationId', 'organizationName', 'orgOwnerId', 'sector', 'role', 'createdBy', 'used', 'usedBy', 'mode', 'createdAt', 'usedAt'])
+        && incoming().mode == 'client'
+        && incoming().createdBy == request.auth.uid
+        && incoming().used == false
+        && incoming().createdAt == request.time
+        && orgExists(incoming().organizationId)
+        && incoming().orgOwnerId == getOrg(incoming().organizationId).ownerId
+        && isOrgManager(incoming().organizationId);
+
+      allow update: if isVerifiedAuth()
+        && isValidId(inviteId)
+        && isValidInvite(incoming(), inviteId)
+        && incoming().id == existing().id
+        && incoming().organizationId == existing().organizationId
+        && (!('orgOwnerId' in existing()) || incoming().orgOwnerId == existing().orgOwnerId)
+        && (!('createdBy' in existing()) || incoming().createdBy == existing().createdBy)
+        && (!('used' in existing()) || incoming().used == existing().used)
+        && (!('mode' in existing()) || incoming().mode == existing().mode)
+        && (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt)
+        && isOrgManager(existing().organizationId)
+        && incoming().diff(existing()).affectedKeys().hasOnly(['organizationName', 'sector']);
+
+      allow delete: if isVerifiedAuth() && isValidId(inviteId) && (
+        existing().orgOwnerId == request.auth.uid ||
+        isOrgManager(existing().organizationId)
+      );
+    }
+  }
+}

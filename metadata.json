@@ -1,0 +1,6 @@
+{
+  "name": "O MEU EPI",
+  "description": "Plataforma para controle de solicitações e entregas de Equipamentos de Proteção Individual (EPIs) com perfis Responsável/SESMT e Colaborador, isolamento por empresa e sincronização em tempo real com Firebase.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
