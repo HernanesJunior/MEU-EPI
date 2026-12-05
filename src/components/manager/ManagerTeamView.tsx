@@ -670,7 +670,7 @@ export function ManagerTeamView({
                   maxLength={100}
                   value={name}
                   onChange={(e) => setName(e.target.value)}
-                  placeholder="Ex: João Pedro Ferreira"
+                  placeholder="Escreva seu nome"
                   className="w-full px-3 py-2 text-xs border border-[#D8E5F0] rounded-xl focus:outline-none focus:ring-2 focus:ring-[#066294]"
                 />
               </div>
