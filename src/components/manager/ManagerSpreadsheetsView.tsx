@@ -11,11 +11,13 @@ import {
   FolderPlus,
   Loader2,
   RefreshCw,
-  ShieldCheck,
+  Send,
   X,
+  Zap,
 } from 'lucide-react';
 import { buildSpreadsheetPayload } from '../../lib/spreadsheetData';
 import { downloadLocalExcelWorkbook } from '../../lib/excelWorkbook';
+import { formatDateTimeBr } from '../../lib/validation';
 import { saveOrganizationSpreadsheetLinks } from '../../services/epiService';
 import {
   clearGoogleWorkspaceToken,
@@ -30,18 +32,14 @@ import {
   type GoogleSheetSummary,
 } from '../../services/googleSheetsService';
 import {
-  createMicrosoftWorkbook,
-  disconnectMicrosoft,
-  fetchMicrosoftConfig,
-  getMicrosoftCachedAccount,
-  getMicrosoftSessionToken,
-  listMicrosoftWorkbooks,
-  startMicrosoftOAuthPopup,
-  syncMicrosoftWorkbook,
-  type MicrosoftAccountInfo,
-  type MicrosoftConfigInfo,
-  type MicrosoftWorkbookSummary,
-} from '../../services/microsoftExcelService';
+  buildPowerAppsPayload,
+  clearPowerAppsConfig,
+  getSamplePowerAppsSchemaJson,
+  isValidHttpsUrl,
+  loadPowerAppsConfig,
+  savePowerAppsConfig,
+  sendToPowerAppsWebhook,
+} from '../../services/powerAppsService';
 import type {
   CatalogItem,
   EpiRequest,
@@ -57,7 +55,7 @@ interface ManagerSpreadsheetsViewProps {
 }
 
 interface PendingConfirmAction {
-  provider: 'google' | 'microsoft';
+  provider: 'google' | 'powerapps';
   targetName: string;
   targetId: string;
   onConfirm: () => Promise<void>;
@@ -89,65 +87,44 @@ export function ManagerSpreadsheetsView({
   const [googleMessage, setGoogleMessage] = useState<string | null>(null);
   const [googleError, setGoogleError] = useState<string | null>(null);
 
-  // Microsoft Excel (OneDrive) state
-  const [msConfig, setMsConfig] = useState<MicrosoftConfigInfo | null>(null);
-  const [msUnavailable, setMsUnavailable] = useState(false);
-  const [msAccount, setMsAccount] = useState<MicrosoftAccountInfo | null>(() =>
-    getMicrosoftCachedAccount()
+  // Microsoft Power Apps (via Power Automate) state
+  const [powerAppUrl, setPowerAppUrl] = useState<string>(() => loadPowerAppsConfig(org.id).appUrl);
+  const [powerWebhookUrl, setPowerWebhookUrl] = useState<string>(
+    () => loadPowerAppsConfig(org.id).webhookUrl
   );
-  const [msConnected, setMsConnected] = useState(() => Boolean(getMicrosoftSessionToken()));
-  const [msWorkbooks, setMsWorkbooks] = useState<MicrosoftWorkbookSummary[]>([]);
-  const [selectedMsId, setSelectedMsId] = useState<string>(org.excelItemId || '');
-  const [newMsTitle, setNewMsTitle] = useState(`MEU-EPI-${org.sector || org.name}`);
-  const [msBusy, setMsBusy] = useState(false);
-  const [msMessage, setMsMessage] = useState<string | null>(null);
-  const [msError, setMsError] = useState<string | null>(null);
-  const [copiedCallback, setCopiedCallback] = useState(false);
+  const [powerLastSyncAt, setPowerLastSyncAt] = useState<string | undefined>(
+    () => loadPowerAppsConfig(org.id).lastSyncAt
+  );
+  const [powerBusy, setPowerBusy] = useState(false);
+  const [powerMessage, setPowerMessage] = useState<string | null>(null);
+  const [powerError, setPowerError] = useState<string | null>(null);
+  const [copiedPowerSchema, setCopiedPowerSchema] = useState(false);
+  const [showPowerGuide, setShowPowerGuide] = useState(false);
 
-  // Confirmation modal before mutating end-user cloud spreadsheets
+  // Confirmation modal before mutating cloud targets
   const [confirmAction, setConfirmAction] = useState<PendingConfirmAction | null>(null);
   const [confirmBusy, setConfirmBusy] = useState(false);
 
   // Mobile collapsible card state (desktop stays always open)
   const [mobileGoogleOpen, setMobileGoogleOpen] = useState(false);
-  const [mobileMsOpen, setMobileMsOpen] = useState(false);
+  const [mobilePowerOpen, setMobilePowerOpen] = useState(false);
 
   useEffect(() => {
     setSelectedGoogleId(org.googleSheetId || '');
-    setSelectedMsId(org.excelItemId || '');
-  }, [org.googleSheetId, org.excelItemId]);
+  }, [org.googleSheetId]);
 
   useEffect(() => {
-    let active = true;
-    void fetchMicrosoftConfig()
-      .then((cfg) => {
-        if (active) {
-          setMsConfig(cfg);
-          setMsUnavailable(false);
-        }
-      })
-      .catch(() => {
-        if (active) {
-          setMsConfig(null);
-          setMsUnavailable(true);
-        }
-      });
-    return () => {
-      active = false;
-    };
-  }, []);
+    const saved = loadPowerAppsConfig(org.id);
+    setPowerAppUrl(saved.appUrl);
+    setPowerWebhookUrl(saved.webhookUrl);
+    setPowerLastSyncAt(saved.lastSyncAt);
+  }, [org.id]);
 
   useEffect(() => {
     if (googleConnected && googleHasDriveList) {
       void refreshGoogleSheets();
     }
   }, [googleConnected, googleHasDriveList]);
-
-  useEffect(() => {
-    if (msConnected) {
-      void refreshMsWorkbooks();
-    }
-  }, [msConnected]);
 
   async function handleDownloadOfflineXlsx() {
     setDownloadingXlsx(true);
@@ -257,86 +234,103 @@ export function ManagerSpreadsheetsView({
     });
   }
 
-  async function refreshMsWorkbooks() {
-    setMsError(null);
-    try {
-      const files = await listMicrosoftWorkbooks();
-      setMsWorkbooks(files);
-    } catch (err) {
-      setMsError(err instanceof Error ? err.message : 'Erro ao listar arquivos no OneDrive.');
-      if (!getMicrosoftSessionToken()) {
-        setMsConnected(false);
-        setMsAccount(null);
-      }
-    }
-  }
+  function handleSavePowerAppsSettings() {
+    setPowerError(null);
+    setPowerMessage(null);
 
-  async function handleConnectMicrosoft() {
-    setMsError(null);
-    setMsMessage(null);
-    setMsBusy(true);
-    try {
-      const { account } = await startMicrosoftOAuthPopup();
-      setMsAccount(account);
-      setMsConnected(true);
-      await refreshMsWorkbooks();
-    } catch (err) {
-      setMsError(err instanceof Error ? err.message : 'Não foi possível conectar à Microsoft.');
-    } finally {
-      setMsBusy(false);
-    }
-  }
+    const trimmedApp = powerAppUrl.trim();
+    const trimmedWebhook = powerWebhookUrl.trim();
 
-  async function handleDisconnectMicrosoft() {
-    await disconnectMicrosoft();
-    setMsConnected(false);
-    setMsAccount(null);
-    setMsWorkbooks([]);
-    setMsMessage(null);
-  }
-
-  async function handleCreateNewMsWorkbook() {
-    setMsError(null);
-    setMsMessage(null);
-    setMsBusy(true);
-    try {
-      const created = await createMicrosoftWorkbook(newMsTitle, payload);
-      setSelectedMsId(created.id);
-      await saveOrganizationSpreadsheetLinks(org.id, {
-        excelItemId: created.id,
-        excelFileName: created.name,
-      });
-      await refreshMsWorkbooks();
-      setMsMessage(`Arquivo "${created.name}" criado no OneDrive com Dashboard e dados!`);
-    } catch (err) {
-      setMsError(err instanceof Error ? err.message : 'Erro ao criar arquivo no OneDrive.');
-    } finally {
-      setMsBusy(false);
-    }
-  }
-
-  function requestMsSyncConfirm() {
-    if (!selectedMsId) {
-      setMsError('Selecione um arquivo Excel (.xlsx) do OneDrive ou crie um novo acima.');
+    if (trimmedApp && !isValidHttpsUrl(trimmedApp)) {
+      setPowerError('O link do Power Apps deve começar com https://');
       return;
     }
-    const found = msWorkbooks.find((f) => f.id === selectedMsId);
-    const targetName = found?.name || org.excelFileName || selectedMsId;
+    if (trimmedWebhook && !isValidHttpsUrl(trimmedWebhook)) {
+      setPowerError('A URL do gatilho HTTP do Power Automate deve começar com https://');
+      return;
+    }
+    if (!trimmedApp && !trimmedWebhook) {
+      clearPowerAppsConfig(org.id);
+      setPowerLastSyncAt(undefined);
+      setPowerMessage('Configuração do Power Apps removida.');
+      return;
+    }
+
+    savePowerAppsConfig(org.id, {
+      appUrl: trimmedApp,
+      webhookUrl: trimmedWebhook,
+      lastSyncAt: powerLastSyncAt,
+    });
+    setPowerMessage('Configuração do Microsoft Power Apps salva neste dispositivo!');
+  }
+
+  function handleClearPowerAppsSettings() {
+    clearPowerAppsConfig(org.id);
+    setPowerAppUrl('');
+    setPowerWebhookUrl('');
+    setPowerLastSyncAt(undefined);
+    setPowerError(null);
+    setPowerMessage('Configuração do Power Apps limpa.');
+  }
+
+  function requestPowerAppsSyncConfirm() {
+    setPowerError(null);
+    setPowerMessage(null);
+
+    const trimmedWebhook = powerWebhookUrl.trim();
+    const trimmedApp = powerAppUrl.trim();
+
+    if (!isValidHttpsUrl(trimmedWebhook)) {
+      setPowerError('Cole uma URL HTTPS válida do gatilho HTTP do Power Automate antes de enviar.');
+      return;
+    }
+    if (trimmedApp && !isValidHttpsUrl(trimmedApp)) {
+      setPowerError('O link do Power Apps deve começar com https://');
+      return;
+    }
+
+    savePowerAppsConfig(org.id, {
+      appUrl: trimmedApp,
+      webhookUrl: trimmedWebhook,
+      lastSyncAt: powerLastSyncAt,
+    });
+
+    const targetLabel = trimmedApp
+      ? `Power Apps (${trimmedApp})`
+      : 'Fluxo Power Automate → Power Apps';
 
     setConfirmAction({
-      provider: 'microsoft',
-      targetId: selectedMsId,
-      targetName,
+      provider: 'powerapps',
+      targetId: trimmedWebhook,
+      targetName: targetLabel,
       onConfirm: async () => {
-        setMsError(null);
-        setMsMessage(null);
-        const updated = await syncMicrosoftWorkbook(selectedMsId, payload);
-        await saveOrganizationSpreadsheetLinks(org.id, {
-          excelItemId: updated.id,
-          excelFileName: updated.name,
-        });
-        await refreshMsWorkbooks();
-        setMsMessage(`Excel "${updated.name}" e aba Dashboard atualizados no OneDrive!`);
+        setPowerBusy(true);
+        try {
+          const powerPayload = buildPowerAppsPayload({
+            org,
+            requests,
+            catalog,
+            members,
+            summary: payload.summary,
+          });
+          await sendToPowerAppsWebhook(trimmedWebhook, powerPayload);
+
+          const syncLabel = formatDateTimeBr(new Date());
+          setPowerLastSyncAt(syncLabel);
+          savePowerAppsConfig(org.id, {
+            appUrl: trimmedApp,
+            webhookUrl: trimmedWebhook,
+            lastSyncAt: syncLabel,
+          });
+
+          await saveOrganizationSpreadsheetLinks(org.id, {
+            excelFileName: `Power Apps (${syncLabel})`,
+          }).catch(() => {});
+
+          setPowerMessage('Dados enviados com sucesso para o Power Automate / Power Apps!');
+        } finally {
+          setPowerBusy(false);
+        }
       },
     });
   }
@@ -348,11 +342,11 @@ export function ManagerSpreadsheetsView({
       await confirmAction.onConfirm();
       setConfirmAction(null);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Erro ao atualizar planilha.';
+      const msg = err instanceof Error ? err.message : 'Erro ao atualizar integração.';
       if (confirmAction.provider === 'google') {
         setGoogleError(msg);
       } else {
-        setMsError(msg);
+        setPowerError(msg);
       }
       setConfirmAction(null);
     } finally {
@@ -360,11 +354,11 @@ export function ManagerSpreadsheetsView({
     }
   }
 
-  async function copyCallbackUrl(url: string) {
+  async function copyPowerAppsSchema() {
     try {
-      await navigator.clipboard.writeText(url);
-      setCopiedCallback(true);
-      window.setTimeout(() => setCopiedCallback(false), 2000);
+      await navigator.clipboard.writeText(getSamplePowerAppsSchemaJson());
+      setCopiedPowerSchema(true);
+      window.setTimeout(() => setCopiedPowerSchema(false), 2500);
     } catch {
       // clipboard blocked
     }
@@ -373,7 +367,8 @@ export function ManagerSpreadsheetsView({
   const activeGoogleLink = org.googleSheetId
     ? `https://docs.google.com/spreadsheets/d/${org.googleSheetId}/edit`
     : null;
-  const activeMsWorkbook = msWorkbooks.find((w) => w.id === (selectedMsId || org.excelItemId));
+  const activePowerAppLink = isValidHttpsUrl(powerAppUrl) ? powerAppUrl.trim() : null;
+  const powerConfigured = Boolean(activePowerAppLink || isValidHttpsUrl(powerWebhookUrl));
 
   return (
     <div className="space-y-6">
@@ -383,12 +378,12 @@ export function ManagerSpreadsheetsView({
           <div>
             <h2 className="text-base font-bold text-[#0F2438] flex items-center gap-2">
               <FileSpreadsheet className="w-5 h-5 text-[#066294]" />
-              Planilhas & Dashboard em Nuvem
+              Planilhas & Integrações em Nuvem
             </h2>
             <p className="text-xs text-slate-500 mt-1">
               Atualize as abas <strong>Dashboard</strong>, <strong>Movimentacoes</strong>,{' '}
               <strong>Catalogo_EPIs</strong> e <strong>Colaboradores</strong> no Google Planilhas,
-              Microsoft Excel (OneDrive) ou baixe o arquivo completo em <code>.xlsx</code>.
+              envie para o <strong>Microsoft Power Apps</strong> ou baixe em <code>.xlsx</code>.
             </p>
           </div>
 
@@ -681,36 +676,37 @@ export function ManagerSpreadsheetsView({
           </div>
         </section>
 
-        {/* 2. Microsoft Excel (OneDrive / 365) Card */}
+        {/* 2. Microsoft Power Apps (via Power Automate) Card */}
         <section className="bg-white border border-[#E6EEF5] rounded-2xl p-4 sm:p-5 shadow-[0_2px_12px_-4px_rgba(15,36,56,0.03)] flex flex-col">
           <button
             type="button"
-            aria-expanded={mobileMsOpen}
-            onClick={() => setMobileMsOpen((prev) => !prev)}
+            aria-expanded={mobilePowerOpen}
+            onClick={() => setMobilePowerOpen((prev) => !prev)}
             className="md:hidden w-full flex items-center justify-between gap-3 text-left"
           >
             <div className="min-w-0">
-              <h3 className="text-sm font-bold text-[#0F2438]">
-                Microsoft Excel (OneDrive / 365)
+              <h3 className="text-sm font-bold text-[#0F2438] flex items-center gap-1.5">
+                <Zap className="w-4 h-4 text-[#742774] shrink-0" />
+                Microsoft Power Apps
               </h3>
               <p className="text-[11px] text-slate-500 mt-0.5 truncate">
-                {msConnected
-                  ? msAccount?.email || msAccount?.displayName || 'Conectado'
-                  : msConfig && !msConfig.configured
-                    ? 'Configuração pendente — toque para ver'
-                    : 'Toque para conectar ou atualizar Excel'}
+                {powerConfigured
+                  ? powerLastSyncAt
+                    ? `Último envio: ${powerLastSyncAt}`
+                    : 'Configurado — toque para enviar dados'
+                  : 'Toque para conectar via Power Automate'}
               </p>
             </div>
             <div className="flex items-center gap-2 shrink-0">
-              {msConnected && (
+              {powerConfigured && (
                 <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg">
                   <CheckCircle2 className="w-3 h-3" />
-                  Conectado
+                  Ativo
                 </span>
               )}
               <ChevronDown
                 className={`w-4 h-4 text-slate-500 transition-transform ${
-                  mobileMsOpen ? 'rotate-180' : ''
+                  mobilePowerOpen ? 'rotate-180' : ''
                 }`}
               />
             </div>
@@ -718,245 +714,208 @@ export function ManagerSpreadsheetsView({
 
           <div
             className={`${
-              mobileMsOpen ? 'flex mt-4 pt-4 border-t border-[#EEF4F8]' : 'hidden'
+              mobilePowerOpen ? 'flex mt-4 pt-4 border-t border-[#EEF4F8]' : 'hidden'
             } md:flex md:mt-0 md:pt-0 md:border-t-0 flex-1 flex-col justify-between gap-4`}
           >
             <div className="space-y-4">
               <div className="hidden md:flex items-start justify-between gap-3 border-b border-[#EEF4F8] pb-3">
                 <div>
-                  <h3 className="text-sm font-bold text-[#0F2438]">
-                    Microsoft Excel (OneDrive / 365)
+                  <h3 className="text-sm font-bold text-[#0F2438] flex items-center gap-1.5">
+                    <Zap className="w-4 h-4 text-[#742774]" />
+                    Microsoft Power Apps
                   </h3>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    Crie ou atualize um arquivo <code>.xlsx</code> direto na conta Microsoft do
-                    responsável.
+                    Envie pedidos, catálogo e colaboradores direto para seu aplicativo Power Apps
+                    via Power Automate, sem precisar configurar servidor.
                   </p>
                 </div>
-                {msConnected && (
+                {powerConfigured && (
                   <span className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg shrink-0">
                     <CheckCircle2 className="w-3.5 h-3.5" />
-                    Conectado
+                    Configurado
                   </span>
                 )}
               </div>
 
               <p className="md:hidden text-xs text-slate-500">
-                Crie ou atualize um arquivo <code>.xlsx</code> direto na conta Microsoft do
-                responsável.
+                Envie pedidos, catálogo e colaboradores direto para seu aplicativo Power Apps via
+                Power Automate.
               </p>
 
-            {msError && (
-              <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-800 flex items-start gap-2">
-                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                <span>{msError}</span>
-              </div>
-            )}
-
-            {msMessage && (
-              <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 flex items-start gap-2">
-                <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
-                <span>{msMessage}</span>
-              </div>
-            )}
-
-            {msUnavailable ? (
-              <div className="p-4 rounded-xl bg-[#F4F8FB] border border-[#E6EEF5] space-y-2 text-xs text-slate-600 leading-relaxed">
-                <p className="font-semibold text-[#0F2438]">
-                  Sincronização direta com OneDrive indisponível nesta hospedagem
-                </p>
-                <p>
-                  Você pode baixar a planilha completa em <strong>Excel (.xlsx)</strong> pelo botão
-                  acima ou sincronizar em tempo real com o <strong>Google Planilhas</strong> ao lado.
-                </p>
-              </div>
-            ) : msConfig && !msConfig.configured ? (
-              <div className="p-4 rounded-xl bg-[#FDF0EB]/70 border border-[#F8D6C9] space-y-3 text-xs text-[#0F2438]">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <p className="font-semibold text-[#B94A29]">
-                    Configuração única no Microsoft Entra ID (365)
-                  </p>
-                  <a
-                    href="https://entra.microsoft.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-[#066294] bg-white border border-[#BFDFF2] hover:bg-[#EAF4FA] rounded-lg"
-                  >
-                    <ExternalLink className="w-3 h-3" />
-                    Abrir Portal Microsoft
-                  </a>
+              {powerError && (
+                <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-800 flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{powerError}</span>
                 </div>
+              )}
 
-                <ol className="list-decimal list-inside space-y-1.5 text-slate-700 leading-relaxed">
-                  <li>
-                    Clique em <strong>Novo registro</strong>, dê um nome (ex: <code>MEU EPI</code>) e
-                    em tipos de conta escolha <strong>Contas organizacionais e pessoais</strong>.
-                  </li>
-                  <li>
-                    Em <strong>URI de Redirecionamento (Web)</strong>, cole a URL abaixo:
-                  </li>
-                </ol>
-
-                <div className="flex items-center gap-2 bg-white border border-[#E6EEF5] rounded-xl p-2">
-                  <code className="text-[11px] font-mono text-[#066294] truncate flex-1">
-                    {msConfig.callbackUrl}
-                  </code>
-                  <button
-                    type="button"
-                    onClick={() => void copyCallbackUrl(msConfig.callbackUrl)}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-[#0F2438] bg-[#F4F8FB] hover:bg-[#EAF4FA] rounded-lg shrink-0"
-                  >
-                    {copiedCallback ? (
-                      <Check className="w-3.5 h-3.5 text-emerald-600" />
-                    ) : (
-                      <Copy className="w-3.5 h-3.5" />
-                    )}
-                    {copiedCallback ? 'Copiado!' : 'Copiar URL'}
-                  </button>
+              {powerMessage && (
+                <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 flex items-start gap-2">
+                  <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{powerMessage}</span>
                 </div>
+              )}
 
-                <ol start={3} className="list-decimal list-inside space-y-1.5 text-slate-700 leading-relaxed">
-                  <li>
-                    Em <strong>Permissões de API → Microsoft Graph (Delegadas)</strong>, adicione{' '}
-                    <code>User.Read</code>, <code>Files.ReadWrite</code> e <code>offline_access</code>.
-                  </li>
-                  <li>
-                    Copie o <strong>ID do aplicativo (cliente)</strong> (<code>MICROSOFT_CLIENT_ID</code>)
-                    e gere um segredo em <strong>Certificados e segredos</strong> copiando o{' '}
-                    <strong>Valor</strong> (<code>MICROSOFT_CLIENT_SECRET</code>).
-                  </li>
-                  <li>
-                    Salve ambos nos <strong>Secrets</strong> do projeto (com{' '}
-                    <code>MICROSOFT_TENANT_ID=common</code>) e atualize a página para liberar o botão{' '}
-                    <strong>Conectar conta Microsoft</strong>.
-                  </li>
-                </ol>
-              </div>
-            ) : !msConnected ? (
-              <div className="p-4 rounded-xl bg-[#F4F8FB] border border-[#E6EEF5] space-y-3">
-                <p className="text-xs text-slate-600 leading-relaxed">
-                  Entre com a conta Microsoft 365 ou OneDrive do responsável para atualizar seu
-                  arquivo Excel e recalcular o Dashboard automaticamente.
-                </p>
-                <button
-                  type="button"
-                  disabled={msBusy || !msConfig}
-                  onClick={() => void handleConnectMicrosoft()}
-                  className="inline-flex items-center gap-2.5 px-4 py-2.5 bg-[#0F2438] hover:bg-[#193550] text-white text-xs font-semibold rounded-xl transition-colors disabled:opacity-60"
-                >
-                  <ShieldCheck className="w-4 h-4 text-[#60B6E5]" />
-                  {msBusy ? 'Conectando...' : 'Conectar conta Microsoft'}
-                </button>
-              </div>
-            ) : (
-              <div className="space-y-4">
-                <div className="flex items-center justify-between gap-2 p-3 rounded-xl bg-[#EAF4FA] border border-[#CBE2F2] text-xs">
-                  <span className="text-[#0F2438] truncate">
-                    Conta:{' '}
-                    <strong>{msAccount?.email || msAccount?.displayName || 'Microsoft'}</strong>
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => void handleDisconnectMicrosoft()}
-                    className="text-[11px] font-semibold text-slate-600 hover:text-red-700 whitespace-nowrap"
-                  >
-                    Desconectar
-                  </button>
-                </div>
-
-                {/* Create new OneDrive workbook */}
-                <div className="p-3.5 rounded-xl bg-[#F4F8FB] border border-[#E6EEF5] space-y-2">
-                  <label className="block text-xs font-semibold text-[#0F2438]">
-                    Criar novo arquivo Excel (.xlsx) no OneDrive
+              <div className="space-y-3">
+                <div>
+                  <label className="block text-xs font-semibold text-[#0F2438] mb-1">
+                    URL do Gatilho HTTP (Power Automate)
                   </label>
-                  <div className="flex flex-col sm:flex-row gap-2">
-                    <input
-                      type="text"
-                      value={newMsTitle}
-                      onChange={(e) => setNewMsTitle(e.target.value)}
-                      placeholder="Nome do arquivo .xlsx"
-                      className="flex-1 px-3 py-2 text-xs bg-white border border-[#D8E5F0] rounded-xl focus:outline-none focus:ring-2 focus:ring-[#066294]"
-                    />
-                    <button
-                      type="button"
-                      disabled={msBusy}
-                      onClick={() => void handleCreateNewMsWorkbook()}
-                      className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-[#066294] hover:bg-[#05527C] disabled:opacity-60 rounded-xl whitespace-nowrap shrink-0"
-                    >
-                      <FolderPlus className="w-3.5 h-3.5" />
-                      Criar Excel no OneDrive
-                    </button>
-                  </div>
+                  <input
+                    type="url"
+                    value={powerWebhookUrl}
+                    onChange={(e) => setPowerWebhookUrl(e.target.value)}
+                    placeholder="https://prod-00.brazilsouth.logic.azure.com/workflows/..."
+                    className="w-full px-3 py-2 text-xs bg-[#F4F8FB] border border-[#D8E5F0] rounded-xl focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#742774]"
+                  />
+                  <p className="text-[11px] text-slate-500 mt-1">
+                    Recebe o JSON com resumo, movimentações, catálogo e colaboradores para gravar
+                    no Dataverse, SharePoint ou Excel do seu Power Apps.
+                  </p>
                 </div>
 
-                {/* Or pick existing .xlsx from OneDrive */}
-                <div className="space-y-2.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <label className="text-xs font-semibold text-[#0F2438]">
-                      Ou atualizar arquivo Excel (.xlsx) existente
-                    </label>
+                <div>
+                  <label className="block text-xs font-semibold text-[#0F2438] mb-1">
+                    Link do seu App no Power Apps <span className="font-normal text-slate-400">(opcional)</span>
+                  </label>
+                  <input
+                    type="url"
+                    value={powerAppUrl}
+                    onChange={(e) => setPowerAppUrl(e.target.value)}
+                    placeholder="https://apps.powerapps.com/play/e/..."
+                    className="w-full px-3 py-2 text-xs bg-[#F4F8FB] border border-[#D8E5F0] rounded-xl focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#742774]"
+                  />
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                  <div className="flex items-center gap-2">
                     <button
                       type="button"
-                      onClick={() => void refreshMsWorkbooks()}
-                      className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#066294] hover:underline"
+                      onClick={handleSavePowerAppsSettings}
+                      className="px-3.5 py-2 text-xs font-semibold text-white bg-[#0F2438] hover:bg-[#193550] rounded-xl transition-colors"
                     >
-                      <RefreshCw className="w-3 h-3" />
-                      Atualizar lista
+                      Salvar configuração
                     </button>
+                    {powerConfigured && (
+                      <button
+                        type="button"
+                        onClick={handleClearPowerAppsSettings}
+                        className="px-3 py-2 text-xs font-medium text-slate-600 hover:text-red-700 rounded-xl transition-colors"
+                      >
+                        Limpar
+                      </button>
+                    )}
                   </div>
 
-                  <select
-                    value={selectedMsId}
-                    onChange={(e) => setSelectedMsId(e.target.value)}
-                    className="w-full px-3 py-2 text-xs bg-white border border-[#D8E5F0] rounded-xl focus:outline-none focus:ring-2 focus:ring-[#066294]"
+                  <button
+                    type="button"
+                    onClick={() => setShowPowerGuide((prev) => !prev)}
+                    className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#742774] hover:underline"
                   >
-                    <option value="">Selecione um arquivo .xlsx no OneDrive...</option>
-                    {msWorkbooks.map((file) => (
-                      <option key={file.id} value={file.id}>
-                        {file.name}
-                      </option>
-                    ))}
-                  </select>
+                    {showPowerGuide ? 'Ocultar passo a passo' : 'Como criar o fluxo (3 passos)'}
+                    <ChevronDown
+                      className={`w-3.5 h-3.5 transition-transform ${
+                        showPowerGuide ? 'rotate-180' : ''
+                      }`}
+                    />
+                  </button>
                 </div>
               </div>
-            )}
-          </div>
 
-          <div className="pt-3 border-t border-[#EEF4F8] flex flex-wrap items-center justify-between gap-2">
-            {activeMsWorkbook?.webUrl ? (
-              <a
-                href={activeMsWorkbook.webUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-1 text-xs font-semibold text-[#066294] hover:underline"
-              >
-                <ExternalLink className="w-3.5 h-3.5" />
-                Abrir {activeMsWorkbook.name}
-              </a>
-            ) : org.excelFileName ? (
-              <span className="text-[11px] text-slate-600 truncate">
-                Último arquivo: <strong>{org.excelFileName}</strong>
-              </span>
-            ) : (
-              <span className="text-[11px] text-slate-400">Nenhum Excel vinculado ainda</span>
-            )}
+              {showPowerGuide && (
+                <div className="p-4 rounded-xl bg-[#FAF5FB] border border-[#E7D4EB] space-y-3 text-xs text-[#0F2438]">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="font-semibold text-[#742774]">
+                      Conectar Power Automate ao Power Apps
+                    </p>
+                    <a
+                      href="https://make.powerautomate.com/"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-[#742774] bg-white border border-[#DEC0E4] hover:bg-[#F5EBF7] rounded-lg"
+                    >
+                      <ExternalLink className="w-3 h-3" />
+                      Abrir Power Automate
+                    </a>
+                  </div>
 
-            {msConnected && (
+                  <ol className="list-decimal list-inside space-y-1.5 text-slate-700 leading-relaxed">
+                    <li>
+                      No Power Automate, clique em <strong>Criar → Fluxo da nuvem instantâneo</strong> e
+                      escolha o gatilho <strong>Quando uma solicitação HTTP é recebida</strong>.
+                    </li>
+                    <li>
+                      Clique em <strong>Usar payload de exemplo para gerar o esquema</strong> e cole o
+                      modelo JSON abaixo (depois adicione a ação de gravar no <strong>SharePoint</strong>,{' '}
+                      <strong>Dataverse</strong> ou <strong>Excel</strong> do seu Power Apps).
+                    </li>
+                    <li>
+                      Salve o fluxo, copie a <strong>URL HTTP POST</strong> gerada no gatilho e cole no
+                      campo acima.
+                    </li>
+                  </ol>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => void copyPowerAppsSchema()}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-semibold text-[#0F2438] bg-white border border-[#DEC0E4] hover:bg-[#F5EBF7] rounded-lg"
+                    >
+                      {copiedPowerSchema ? (
+                        <Check className="w-3.5 h-3.5 text-emerald-600" />
+                      ) : (
+                        <Copy className="w-3.5 h-3.5 text-[#742774]" />
+                      )}
+                      {copiedPowerSchema ? 'Modelo JSON copiado!' : 'Copiar modelo JSON'}
+                    </button>
+                    <span className="text-[11px] text-slate-500">
+                      Salvo localmente neste navegador
+                    </span>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="pt-3 border-t border-[#EEF4F8] flex flex-wrap items-center justify-between gap-2">
+              {activePowerAppLink ? (
+                <a
+                  href={activePowerAppLink}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 text-xs font-semibold text-[#742774] hover:underline"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  Abrir no Power Apps
+                </a>
+              ) : powerLastSyncAt ? (
+                <span className="text-[11px] text-slate-600 truncate">
+                  Último envio: <strong>{powerLastSyncAt}</strong>
+                </span>
+              ) : org.excelFileName ? (
+                <span className="text-[11px] text-slate-600 truncate">
+                  Último registro: <strong>{org.excelFileName}</strong>
+                </span>
+              ) : (
+                <span className="text-[11px] text-slate-400">
+                  Nenhum fluxo Power Apps vinculado ainda
+                </span>
+              )}
+
               <button
                 type="button"
-                disabled={msBusy || !selectedMsId}
-                onClick={requestMsSyncConfirm}
-                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 rounded-xl transition-colors"
+                disabled={powerBusy || !isValidHttpsUrl(powerWebhookUrl)}
+                onClick={requestPowerAppsSyncConfirm}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#742774] hover:bg-[#5E1E5E] disabled:opacity-50 rounded-xl transition-colors"
               >
-                <RefreshCw className="w-3.5 h-3.5" />
-                Atualizar Excel no OneDrive
+                <Send className="w-3.5 h-3.5" />
+                {powerBusy ? 'Enviando...' : 'Enviar para Power Apps'}
               </button>
-            )}
-          </div>
+            </div>
           </div>
         </section>
       </div>
 
-      {/* Explicit User Confirmation Modal before overwriting cloud spreadsheet data */}
+      {/* Explicit User Confirmation Modal before sending cloud data */}
       {confirmAction && (
         <div
           className="fixed inset-0 z-50 bg-[#0F2438]/50 backdrop-blur-[1px] flex items-center justify-center p-4"
@@ -968,12 +927,14 @@ export function ManagerSpreadsheetsView({
             <div className="flex items-start justify-between gap-3 border-b border-[#EEF4F8] pb-3">
               <div>
                 <h3 id="sync-confirm-title" className="text-sm font-bold text-[#0F2438]">
-                  Confirmar atualização da planilha?
+                  {confirmAction.provider === 'google'
+                    ? 'Confirmar atualização da planilha?'
+                    : 'Confirmar envio para o Power Apps?'}
                 </h3>
                 <p className="text-[11px] text-slate-500 mt-0.5">
                   {confirmAction.provider === 'google'
                     ? 'Google Planilhas'
-                    : 'Microsoft Excel (OneDrive)'}
+                    : 'Microsoft Power Apps (via Power Automate)'}
                 </p>
               </div>
               <button
@@ -989,11 +950,22 @@ export function ManagerSpreadsheetsView({
 
             <div className="space-y-2.5 text-xs text-slate-600 leading-relaxed">
               <p>
-                Esta ação irá atualizar e substituir os dados das abas{' '}
-                <strong className="text-[#0F2438]">Dashboard</strong>,{' '}
-                <strong className="text-[#0F2438]">Movimentacoes</strong>,{' '}
-                <strong className="text-[#0F2438]">Catalogo_EPIs</strong> e{' '}
-                <strong className="text-[#0F2438]">Colaboradores</strong> na planilha:
+                {confirmAction.provider === 'google' ? (
+                  <>
+                    Esta ação irá atualizar e substituir os dados das abas{' '}
+                    <strong className="text-[#0F2438]">Dashboard</strong>,{' '}
+                    <strong className="text-[#0F2438]">Movimentacoes</strong>,{' '}
+                    <strong className="text-[#0F2438]">Catalogo_EPIs</strong> e{' '}
+                    <strong className="text-[#0F2438]">Colaboradores</strong> na planilha:
+                  </>
+                ) : (
+                  <>
+                    Esta ação irá enviar o resumo, as{' '}
+                    <strong className="text-[#0F2438]">movimentações</strong>, o{' '}
+                    <strong className="text-[#0F2438]">catálogo de EPIs</strong> e os{' '}
+                    <strong className="text-[#0F2438]">colaboradores</strong> para o destino:
+                  </>
+                )}
               </p>
               <div className="p-3 rounded-xl bg-[#F4F8FB] border border-[#E6EEF5] font-semibold text-[#0F2438] truncate">
                 {confirmAction.targetName}
@@ -1020,7 +992,11 @@ export function ManagerSpreadsheetsView({
                 className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#066294] hover:bg-[#05527C] disabled:opacity-60 rounded-xl transition-colors"
               >
                 {confirmBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                {confirmBusy ? 'Atualizando...' : 'Confirmar atualização'}
+                {confirmBusy
+                  ? 'Enviando...'
+                  : confirmAction.provider === 'google'
+                    ? 'Confirmar atualização'
+                    : 'Confirmar envio'}
               </button>
             </div>
           </div>
